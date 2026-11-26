@@ -1,287 +1,295 @@
-import io
+import os
 import sqlite3
 from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 
-APP_TITLE = "Aviator Analyzer"
-DB_PATH = "aviator_analyzer.db"
-st.set_page_config(page_title=APP_TITLE, page_icon="✈️", layout="wide")
+st.set_page_config(page_title="Aviator Analyzer", page_icon="✈️", layout="wide", initial_sidebar_state="collapsed")
 
+# ---------- Theme ----------
 st.markdown("""
 <style>
-.block-container {max-width: 1380px; padding-top: 1.6rem; padding-bottom: 3rem;}
-[data-testid="stMetric"] {background: rgba(128,128,128,.09); padding: 13px 15px; border-radius: 12px;}
-div[data-testid="stTabs"] button {font-weight: 600;}
-.muted {color: #9298a5; font-size: .88rem;}
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+:root { color-scheme: dark; }
+html, body, [class*="css"] { font-family: Inter, sans-serif; }
+.stApp { background: radial-gradient(ellipse at 85% 0%, #25133f 0%, #11101a 38%, #0b0b11 78%); color: #f4f1fa; }
+.block-container { max-width: 1250px; padding: 1.2rem 1rem 3rem; }
+[data-testid="stMetric"] { background: linear-gradient(145deg, rgba(38,29,57,.92), rgba(20,19,30,.96)); border: 1px solid rgba(177,130,255,.18); padding: 15px 16px; border-radius: 16px; }
+[data-testid="stMetricLabel"] { color: #b8adc9 !important; }
+[data-testid="stMetricValue"] { color: #fff !important; }
+div[data-testid="stTabs"] button { color: #cfc5dc; font-weight: 650; }
+div[data-testid="stTabs"] button[aria-selected="true"] { color: #d7a8ff; border-bottom-color: #a855f7; }
+.stButton > button, .stDownloadButton > button { border-radius: 12px; border: 1px solid #7141a0; background: linear-gradient(100deg,#7436a8,#9b45c8); color: white; font-weight: 700; min-height: 2.7rem; }
+.stButton > button:hover, .stDownloadButton > button:hover { border-color: #d3a2ff; color: white; }
+div[data-testid="stTextArea"] textarea, div[data-testid="stTextInput"] input { background:#171522; color:#fff; border-radius:12px; }
+section[data-testid="stSidebar"] { background:#11101a; border-right:1px solid #30233e; }
+div[data-testid="stAlert"] { border-radius: 14px; }
+.hero { padding: 22px 22px 18px; border-radius: 22px; border:1px solid rgba(193,140,255,.25); background:linear-gradient(115deg,rgba(87,39,130,.34),rgba(22,20,34,.88)); margin-bottom:18px; }
+.hero-kicker { color:#d4a7ff; font-size:.78rem; font-weight:800; letter-spacing:.16em; text-transform:uppercase; }
+.hero-title { font-size: clamp(2rem,5vw,3rem); font-weight:800; line-height:1.05; margin:.35rem 0; color:#fff; }
+.hero-sub { color:#bdb3ca; font-size:.95rem; }
+.section-card { background:rgba(26,23,37,.82); border:1px solid rgba(177,130,255,.16); border-radius:18px; padding:16px; }
+.pill { display:inline-block; padding:5px 10px; border-radius:999px; background:#2b1b3b; border:1px solid #7141a0; color:#e4c9ff; font-size:.75rem; font-weight:700; }
+.small-muted { color:#9c93a9; font-size:.84rem; }
+@media(max-width:640px) {
+ .block-container { padding: .7rem .65rem 2rem; }
+ .hero { padding:17px; border-radius:17px; }
+ [data-testid="stMetric"] { padding:11px; }
+}
 </style>
 """, unsafe_allow_html=True)
 
-def db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute("""CREATE TABLE IF NOT EXISTS rounds (
+st.markdown("""
+<div class="hero">
+  <div class="hero-kicker">Personal analytics workspace</div>
+  <div class="hero-title">✈️ Aviator Analyzer</div>
+  <div class="hero-sub">Track rounds · Explore distributions · Validate statistical baselines</div>
+  <div style="margin-top:12px"><span class="pill">V3 · Mobile dashboard</span> &nbsp; <span class="pill">No fake predictions</span></div>
+</div>
+""", unsafe_allow_html=True)
+
+# ---------- Storage ----------
+DB_PATH = "aviator_analyzer.db"
+
+def use_supabase():
+    try:
+        return bool(st.secrets.get("SUPABASE_URL") and st.secrets.get("SUPABASE_KEY"))
+    except Exception:
+        return bool(os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_KEY"))
+
+def supabase_client():
+    from supabase import create_client
+    try:
+        url, key = st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"]
+    except Exception:
+        url, key = os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY")
+    return create_client(url, key)
+
+def local_conn():
+    c = sqlite3.connect(DB_PATH, check_same_thread=False)
+    c.execute("""CREATE TABLE IF NOT EXISTS rounds (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         multiplier REAL NOT NULL CHECK(multiplier >= 1.0),
         recorded_at TEXT NOT NULL,
         source TEXT NOT NULL DEFAULT 'manual'
     )""")
-    conn.commit()
-    return conn
+    c.commit()
+    return c
 
-CONN = db()
+LOCAL = local_conn()
 
 def load_data():
-    return pd.read_sql_query(
-        "SELECT id, multiplier, recorded_at, source FROM rounds ORDER BY id ASC",
-        CONN, parse_dates=["recorded_at"]
-    )
+    if use_supabase():
+        try:
+            rows = supabase_client().table("rounds").select("*").order("id").execute().data
+            return pd.DataFrame(rows, columns=["id","multiplier","recorded_at","source"]) if rows else pd.DataFrame(columns=["id","multiplier","recorded_at","source"])
+        except Exception as e:
+            st.error(f"Cloud database connection failed: {e}")
+            return pd.DataFrame(columns=["id","multiplier","recorded_at","source"])
+    return pd.read_sql_query("SELECT id,multiplier,recorded_at,source FROM rounds ORDER BY id", LOCAL, parse_dates=["recorded_at"])
 
 def add_rows(frame, source):
-    if frame.empty:
-        return 0
-    rows = []
+    if frame.empty: return 0
     now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    payload = []
     for _, row in frame.iterrows():
-        val = float(row["multiplier"])
-        if np.isfinite(val) and val >= 1:
+        v = float(row["multiplier"])
+        if np.isfinite(v) and v >= 1:
             ts = row.get("recorded_at")
-            ts = now if pd.isna(ts) else pd.Timestamp(ts).isoformat()
-            rows.append((val, ts, source))
-    if rows:
-        CONN.executemany("INSERT INTO rounds(multiplier, recorded_at, source) VALUES (?, ?, ?)", rows)
-        CONN.commit()
-    return len(rows)
+            payload.append({"multiplier":v, "recorded_at":now if pd.isna(ts) else pd.Timestamp(ts).isoformat(), "source":source})
+    if not payload: return 0
+    if use_supabase():
+        supabase_client().table("rounds").insert(payload).execute()
+    else:
+        LOCAL.executemany("INSERT INTO rounds(multiplier,recorded_at,source) VALUES (:multiplier,:recorded_at,:source)", payload)
+        LOCAL.commit()
+    return len(payload)
+
+def delete_latest():
+    if use_supabase():
+        client = supabase_client()
+        latest = client.table("rounds").select("id").order("id", desc=True).limit(1).execute().data
+        if latest: client.table("rounds").delete().eq("id", latest[0]["id"]).execute()
+    else:
+        LOCAL.execute("DELETE FROM rounds WHERE id=(SELECT MAX(id) FROM rounds)")
+        LOCAL.commit()
+
+def clear_all():
+    if use_supabase(): supabase_client().table("rounds").delete().neq("id", -1).execute()
+    else:
+        LOCAL.execute("DELETE FROM rounds")
+        LOCAL.commit()
 
 def parse_manual(raw):
-    vals = []
+    values=[]
     for token in raw.replace(",", "\n").replace(";", "\n").splitlines():
-        token = token.strip().lower().replace("x", "")
-        if not token:
-            continue
+        token=token.strip().lower().replace("x","")
+        if not token: continue
         try:
-            v = float(token)
-            if np.isfinite(v) and v >= 1:
-                vals.append(v)
-        except ValueError:
-            continue
-    return pd.DataFrame({"multiplier": vals, "recorded_at": [pd.NaT] * len(vals)})
+            v=float(token)
+            if np.isfinite(v) and v>=1: values.append(v)
+        except ValueError: pass
+    return pd.DataFrame({"multiplier":values,"recorded_at":[pd.NaT]*len(values)})
 
 def parse_csv(file):
-    raw = pd.read_csv(file)
-    cols = {c.strip().lower(): c for c in raw.columns}
-    if "multiplier" not in cols:
-        raise ValueError("CSV needs a column named 'multiplier'.")
-    out = pd.DataFrame()
-    out["multiplier"] = pd.to_numeric(raw[cols["multiplier"]], errors="coerce")
-    out["recorded_at"] = pd.to_datetime(raw[cols["recorded_at"]], errors="coerce") if "recorded_at" in cols else pd.NaT
-    out = out.dropna(subset=["multiplier"])
-    out = out[out["multiplier"] >= 1]
-    return out.reset_index(drop=True)
+    raw=pd.read_csv(file)
+    cols={c.strip().lower():c for c in raw.columns}
+    if "multiplier" not in cols: raise ValueError("CSV must contain a 'multiplier' column.")
+    out=pd.DataFrame()
+    out["multiplier"]=pd.to_numeric(raw[cols["multiplier"]],errors="coerce")
+    out["recorded_at"]=pd.to_datetime(raw[cols["recorded_at"]],errors="coerce") if "recorded_at" in cols else pd.NaT
+    out=out.dropna(subset=["multiplier"])
+    return out[out.multiplier>=1].reset_index(drop=True)
 
-def streak_summary(values):
-    if len(values) == 0:
-        return 0, "No data"
-    low = values[-1] < 2
-    count = 0
-    for x in values[::-1]:
-        if (x < 2) == low:
-            count += 1
-        else:
-            break
-    return count, "Below 2x" if low else "2x or higher"
-
-def fmt_pct(x):
-    return f"{x:.1f}%"
-
-st.title("✈️ Aviator Analyzer")
-st.caption("A personal results log, statistics workspace and model-validation lab. Not a next-round predictor.")
-
+# ---------- Sidebar ----------
 with st.sidebar:
-    st.header("Add results")
-    manual = st.text_area("Manual entry", placeholder="1.24\n2.15\n1.00\n8.72", height=120,
-                          help="One multiplier per line. You can include an x suffix.")
-    if st.button("Save manual results", type="primary", use_container_width=True):
-        parsed = parse_manual(manual)
-        count = add_rows(parsed, "manual")
-        if count:
-            st.success(f"Saved {count} results.")
-            st.rerun()
-        st.warning("No valid values found. Multipliers must be 1.00x or higher.")
-
-    st.divider()
-    upload = st.file_uploader("Import results CSV", type=["csv"])
-    if upload and st.button("Import CSV", use_container_width=True):
+    st.markdown("## ✈️ Analyzer menu")
+    st.caption("Add and manage your historical results.")
+    manual=st.text_area("Manual multipliers",placeholder="1.24\n2.15\n1.00\n8.72",height=125)
+    if st.button("＋ Save manual results",use_container_width=True):
         try:
-            parsed = parse_csv(upload)
-            count = add_rows(parsed, "csv")
+            count=add_rows(parse_manual(manual),"manual")
+            st.success(f"Saved {count} results." if count else "No valid multipliers found.")
+            st.rerun()
+        except Exception as e: st.error(str(e))
+    upload=st.file_uploader("Import CSV",type=["csv"])
+    if upload and st.button("Import CSV",use_container_width=True):
+        try:
+            count=add_rows(parse_csv(upload),"csv")
             st.success(f"Imported {count} rows.")
             st.rerun()
-        except Exception as exc:
-            st.error(str(exc))
-
+        except Exception as e: st.error(str(e))
     st.divider()
-    st.subheader("Data controls")
-    data = load_data()
-    if st.button("Undo latest entry", use_container_width=True, disabled=data.empty):
-        CONN.execute("DELETE FROM rounds WHERE id = (SELECT MAX(id) FROM rounds)")
-        CONN.commit()
-        st.rerun()
-    if st.button("Delete all saved data", use_container_width=True, disabled=data.empty):
-        st.session_state.confirm_delete = True
-    if st.session_state.get("confirm_delete", False):
-        st.warning("This permanently deletes the local database records.")
-        a, b = st.columns(2)
-        if a.button("Confirm delete"):
-            CONN.execute("DELETE FROM rounds")
-            CONN.commit()
-            st.session_state.confirm_delete = False
-            st.rerun()
+    st.markdown("**Storage**")
+    st.caption("☁️ Supabase cloud" if use_supabase() else "💾 Local SQLite fallback")
+    if st.button("Undo latest result",use_container_width=True):
+        try: delete_latest(); st.rerun()
+        except Exception as e: st.error(str(e))
+    if st.button("Delete all results",use_container_width=True):
+        st.session_state.confirm_clear=True
+    if st.session_state.get("confirm_clear"):
+        st.warning("Permanently delete all saved results?")
+        a,b=st.columns(2)
+        if a.button("Confirm"):
+            try: clear_all(); st.session_state.confirm_clear=False; st.rerun()
+            except Exception as e: st.error(str(e))
         if b.button("Cancel"):
-            st.session_state.confirm_delete = False
-            st.rerun()
-    st.caption("Data is saved locally in aviator_analyzer.db on the machine running this app.")
+            st.session_state.confirm_clear=False; st.rerun()
 
-data = load_data()
+# ---------- Main data ----------
+data=load_data()
 if data.empty:
-    st.info("No rounds saved yet. Add multipliers in the sidebar or load sample data to explore the app.")
+    st.info("Your dashboard is ready. Add results from the sidebar or load sample data to explore.")
     if st.button("Load sample dataset"):
-        sample = [1.07,1.00,1.22,2.51,1.32,1.17,1.86,9.43,2.14,8.71,1.45,7.11,1.08,28.79,1.63,2.05,1.12,3.42,1.29,1.91]
-        add_rows(pd.DataFrame({"multiplier": sample, "recorded_at": [pd.NaT]*len(sample)}), "sample")
-        st.rerun()
+        sample=[1.07,1.00,1.22,2.51,1.32,1.17,1.86,9.43,2.14,8.71,1.45,7.11,1.08,28.79,1.63,2.05,1.12,3.42,1.29,1.91,1.44,2.26,1.08,4.18,1.67,3.03,1.21,1.92,6.4,1.14]
+        try:
+            add_rows(pd.DataFrame({"multiplier":sample,"recorded_at":[pd.NaT]*len(sample)}),"sample")
+            st.rerun()
+        except Exception as e: st.error(str(e))
     st.stop()
 
-data["round_no"] = np.arange(1, len(data)+1)
-with st.expander("Filters", expanded=False):
-    f1, f2 = st.columns(2)
-    min_mult = float(data.multiplier.min())
-    max_mult = float(data.multiplier.max())
-    low, high = f1.slider("Multiplier range", min_value=min_mult, max_value=max_mult,
-                          value=(min_mult, max_mult), step=max((max_mult-min_mult)/100, 0.01))
-    source_options = ["manual", "csv", "sample"]
-    chosen_sources = f2.multiselect("Entry source", source_options, default=source_options)
-filtered = data[data.multiplier.between(low, high) & data.source.isin(chosen_sources)].copy()
+data["round_no"]=np.arange(1,len(data)+1)
+with st.expander("⚙️ Filter dashboard",expanded=False):
+    lo=float(data.multiplier.min()); hi=float(data.multiplier.max())
+    if hi==lo: hi=lo+0.01
+    low,high=st.slider("Multiplier range",lo,hi,(lo,hi))
+    sources=st.multiselect("Source",["manual","csv","sample"],default=["manual","csv","sample"])
+filtered=data[data.multiplier.between(low,high)&data.source.isin(sources)].copy()
 if filtered.empty:
     st.warning("No results match these filters.")
     st.stop()
+v=filtered.multiplier.to_numpy()
+n=len(v)
+below2=float(np.mean(v<2)*100)
+over5=float(np.mean(v>=5)*100)
+st.caption(f"Showing {n:,} selected rounds · {len(data):,} total saved")
 
-n = len(filtered)
-vals = filtered.multiplier.to_numpy()
-mean = float(np.mean(vals))
-median = float(np.median(vals))
-below2 = float(np.mean(vals < 2) * 100)
-above5 = float(np.mean(vals >= 5) * 100)
-st.caption(f"Showing {n:,} of {len(data):,} saved rounds")
+m1,m2,m3,m4=st.columns(4)
+m1.metric("Rounds tracked",f"{n:,}")
+m2.metric("Average",f"{np.mean(v):.2f}x")
+m3.metric("Below 2x",f"{below2:.1f}%")
+m4.metric("5x or higher",f"{over5:.1f}%")
 
-m1,m2,m3,m4,m5 = st.columns(5)
-m1.metric("Rounds", f"{n:,}")
-m2.metric("Mean", f"{mean:.2f}x")
-m3.metric("Median", f"{median:.2f}x")
-m4.metric("Below 2x", fmt_pct(below2))
-m5.metric("5x or higher", fmt_pct(above5))
-
-overview, distribution, streaks, validation, records = st.tabs(
-    ["Overview", "Distribution", "Streaks", "Model validation", "Records & export"]
-)
-
+overview,patterns,analysis,records=st.tabs(["📊 Overview","🧩 Patterns","🧪 Analysis lab","🗂️ Records"])
 with overview:
-    l, r = st.columns([1.65, 1])
-    with l:
-        st.subheader("Multiplier timeline")
-        chart = px.line(filtered, x="round_no", y="multiplier", markers=True,
-                        labels={"round_no":"Entry order", "multiplier":"Multiplier (x)"})
-        chart.update_layout(height=380, margin=dict(l=5,r=5,t=15,b=5))
-        st.plotly_chart(chart, use_container_width=True)
-    with r:
-        st.subheader("Latest entries")
-        recent = filtered.tail(12).iloc[::-1][["round_no","multiplier","recorded_at"]].copy()
-        recent["multiplier"] = recent.multiplier.map(lambda x:f"{x:.2f}x")
-        st.dataframe(recent, hide_index=True, use_container_width=True, height=330)
-    st.subheader("Multiplier bands")
-    bins = [1,1.5,2,3,5,10,np.inf]
-    labels = ["1.00–1.49x","1.50–1.99x","2.00–2.99x","3.00–4.99x","5.00–9.99x","10x+"]
-    band = pd.cut(filtered.multiplier, bins=bins, labels=labels, right=False, include_lowest=True)
-    band_counts = band.value_counts(sort=False).reindex(labels, fill_value=0)
-    band_df = pd.DataFrame({"Band":band_counts.index, "Rounds":band_counts.values})
-    band_df["Share"] = (band_df.Rounds/n*100).round(1)
-    st.dataframe(band_df, hide_index=True, use_container_width=True)
+    left,right=st.columns([1.5,1])
+    with left:
+        st.markdown("### Multiplier timeline")
+        fig=px.line(filtered,x="round_no",y="multiplier",markers=True,labels={"round_no":"Entry","multiplier":"Multiplier (x)"})
+        fig.update_traces(line=dict(color="#b66cff",width=3),marker=dict(color="#e6c8ff",size=7))
+        fig.update_layout(height=350,paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",font_color="#d9d0e5",margin=dict(l=5,r=5,t=15,b=5))
+        st.plotly_chart(fig,use_container_width=True)
+    with right:
+        st.markdown("### Latest rounds")
+        recent=filtered.tail(10).iloc[::-1][["round_no","multiplier"]].copy()
+        recent["multiplier"]=recent.multiplier.map(lambda x:f"{x:.2f}x")
+        st.dataframe(recent,hide_index=True,use_container_width=True,height=330)
+    st.markdown("### Distribution bands")
+    bins=[1,1.5,2,3,5,10,np.inf]
+    labels=["1.00–1.49x","1.50–1.99x","2.00–2.99x","3.00–4.99x","5.00–9.99x","10x+"]
+    band=pd.cut(filtered.multiplier,bins=bins,labels=labels,right=False,include_lowest=True)
+    counts=band.value_counts(sort=False).reindex(labels,fill_value=0)
+    band_df=pd.DataFrame({"Multiplier band":counts.index,"Rounds":counts.values,"Share (%)":(counts.values/n*100).round(1)})
+    st.dataframe(band_df,hide_index=True,use_container_width=True)
 
-with distribution:
-    st.subheader("Observed distribution")
-    fig = px.histogram(filtered, x="multiplier", nbins=35,
-                       labels={"multiplier":"Multiplier (x)"})
-    fig.update_layout(height=380, margin=dict(l=5,r=5,t=15,b=5))
-    st.plotly_chart(fig, use_container_width=True)
-    q1, q2, q3, q4 = st.columns(4)
-    q1.metric("25th percentile", f"{np.quantile(vals,.25):.2f}x")
-    q2.metric("75th percentile", f"{np.quantile(vals,.75):.2f}x")
-    q3.metric("90th percentile", f"{np.quantile(vals,.90):.2f}x")
-    q4.metric("Maximum", f"{np.max(vals):.2f}x")
-    st.caption("These are summaries of the selected historical sample, not forecasts or guaranteed probabilities for future rounds.")
+with patterns:
+    st.markdown("### Observed streaks")
+    categories=np.where(v<2,"Below 2x","2x or higher")
+    current=categories[-1]; streak=0
+    for item in categories[::-1]:
+        if item==current: streak+=1
+        else: break
+    a,b=st.columns(2)
+    a.metric("Current streak",str(streak))
+    b.metric("Latest category",current)
+    runs=[]; start=0
+    for i in range(1,len(categories)+1):
+        if i==len(categories) or categories[i]!=categories[start]:
+            runs.append({"Start":int(filtered.iloc[start].round_no),"End":int(filtered.iloc[i-1].round_no),"Category":categories[start],"Length":i-start})
+            start=i
+    st.dataframe(pd.DataFrame(runs[::-1]).head(30),hide_index=True,use_container_width=True)
+    st.info("Streaks describe past outcomes only. They do not make the opposite outcome due on the next round.")
 
-with streaks:
-    st.subheader("Recent streaks")
-    streak_n, streak_type = streak_summary(vals)
-    s1,s2 = st.columns(2)
-    s1.metric("Current observed streak", str(streak_n))
-    s2.metric("Streak category", streak_type)
-    labels_streak = np.where(vals < 2, "Below 2x", "2x or higher")
-    runs = []
-    start = 0
-    for i in range(1, len(labels_streak)+1):
-        if i == len(labels_streak) or labels_streak[i] != labels_streak[start]:
-            runs.append({"Start entry":int(filtered.iloc[start].round_no),
-                         "End entry":int(filtered.iloc[i-1].round_no),
-                         "Category":labels_streak[start], "Length":i-start})
-            start = i
-    st.dataframe(pd.DataFrame(runs[::-1]).head(30), hide_index=True, use_container_width=True)
-    st.caption("A streak describes what happened. It does not make the opposite outcome more likely on the next independent round.")
-
-with validation:
-    st.subheader("Baseline validation")
-    st.write("This section tests a simple historical-frequency estimate against a holdout segment. It does not forecast an individual round.")
-    threshold = st.selectbox("Event to evaluate", [("Below 2x", 2.0, "lt"), ("At least 5x", 5.0, "ge"), ("At least 10x", 10.0, "ge")], format_func=lambda x:x[0])
-    test_size = st.slider("Holdout size (%)", 10, 40, 25)
-    if len(vals) < 30:
-        st.warning("Add at least 30 results before interpreting a holdout test. With small samples, estimates are very noisy.")
+with analysis:
+    st.markdown("### Historical event-rate explorer")
+    st.write("Choose an event to inspect its frequency in the rounds you've recorded. This is a description of your sample, not a forecast.")
+    event=st.selectbox("Historical event",["Multiplier below 2x","Multiplier at least 2x","Multiplier at least 5x","Multiplier at least 10x"])
+    event_mask={"Multiplier below 2x":v<2,"Multiplier at least 2x":v>=2,"Multiplier at least 5x":v>=5,"Multiplier at least 10x":v>=10}[event]
+    hits=int(event_mask.sum()); rate=hits/n
+    # Wilson interval, useful for displaying uncertainty around the sample proportion.
+    z=1.96; den=1+z*z/n
+    center=(rate+z*z/(2*n))/den
+    half=z*np.sqrt((rate*(1-rate)/n)+(z*z/(4*n*n)))/den
+    p1,p2,p3=st.columns(3)
+    p1.metric("Observed frequency",f"{rate*100:.1f}%")
+    p2.metric("Matching rounds",f"{hits}/{n}")
+    p3.metric("95% interval",f"{max(0,center-half)*100:.1f}–{min(1,center+half)*100:.1f}%")
+    st.caption("The interval quantifies sampling uncertainty under a simple binomial model. It does not guarantee that future rounds follow the same rate.")
+    st.markdown("### Holdout baseline check")
+    if n<30:
+        st.warning("Add at least 30 results for a basic time-ordered holdout check.")
     else:
-        cut = int(len(vals)*(1-test_size/100))
-        train, test = vals[:cut], vals[cut:]
-        name, t, op = threshold
-        train_events = train < t if op=="lt" else train >= t
-        test_events = test < t if op=="lt" else test >= t
-        p = float(np.mean(train_events))
-        # Constant-rate baseline: predict the training event frequency for every holdout round.
-        brier = float(np.mean((np.full(len(test), p)-test_events.astype(float))**2))
-        prevalence = float(np.mean(test_events))
-        acc_at_half = float(np.mean((np.full(len(test), p)>=.5)==test_events))
-        a,b,c = st.columns(3)
-        a.metric("Training event rate", fmt_pct(p*100))
-        b.metric("Holdout event rate", fmt_pct(prevalence*100))
-        c.metric("Brier score", f"{brier:.4f}")
-        st.caption(f"Holdout rounds: {len(test)}. Constant-rate baseline accuracy at a 50% threshold: {fmt_pct(acc_at_half*100)}.")
-        st.info("A lower Brier score is better for probability estimates, but this single split is not proof of predictive power. Compare against a suitable benchmark and repeat across many time-ordered splits.")
-    st.warning("No ML signal or next-round recommendation is generated. Historical frequencies can shift and may not match the game's true underlying probabilities.")
+        split=int(n*.75)
+        train=v[:split]; test=v[split:]
+        train_mask=train<2
+        test_mask=test<2
+        probability=float(np.mean(train_mask))
+        brier=float(np.mean((np.full(len(test),probability)-test_mask.astype(float))**2))
+        base=float(np.mean(test_mask))
+        x,y,zcol=st.columns(3)
+        x.metric("Training below-2x rate",f"{probability*100:.1f}%")
+        y.metric("Holdout below-2x rate",f"{base*100:.1f}%")
+        zcol.metric("Brier score",f"{brier:.4f}")
+        st.caption("This is a simple frequency baseline, not an AI predictor. A single holdout split is weak evidence; repeat tests across larger, untouched samples.")
+    st.warning("No next-round multiplier or betting signal is generated. Past outcomes cannot reliably reveal the next independent crash result.")
 
 with records:
-    st.subheader("All saved records")
-    view = filtered[["id","multiplier","recorded_at","source"]].copy()
-    st.dataframe(view.sort_values("id", ascending=False), hide_index=True, use_container_width=True, height=400)
-    csv_data = data[["multiplier","recorded_at","source"]].to_csv(index=False).encode("utf-8")
-    st.download_button("Download all saved data (CSV)", csv_data, "aviator_analyzer_export.csv", "text/csv")
-    st.download_button("Download filtered data (CSV)",
-        filtered[["multiplier","recorded_at","source"]].to_csv(index=False).encode("utf-8"),
-        "aviator_analyzer_filtered.csv", "text/csv")
-    st.caption("CSV import requires a 'multiplier' column. Optional columns: 'recorded_at' and 'source'.")
+    st.markdown("### Saved round history")
+    st.dataframe(filtered[["id","multiplier","recorded_at","source"]].iloc[::-1],hide_index=True,use_container_width=True,height=400)
+    st.download_button("⬇ Download CSV backup",data=data[["multiplier","recorded_at","source"]].to_csv(index=False).encode(),file_name="aviator_analyzer_backup.csv",mime="text/csv")
 
-st.divider()
-st.markdown("""
-<div class="muted">
-Responsible-use note: Aviator-style crash-game outcomes are not reliably inferable from previous multipliers.
-This app stores and describes results only. It does not connect to betting accounts, scrape private services,
-recommend stakes, or promise winning predictions. Keep a copy of your CSV export as a backup.
-</div>
-""", unsafe_allow_html=True)
+st.markdown("---")
+st.markdown('<div class="small-muted">Aviator Analyzer is an educational statistics and record-keeping tool. It does not connect to betting accounts, automate wagers, or claim to predict future multipliers.</div>',unsafe_allow_html=True)
